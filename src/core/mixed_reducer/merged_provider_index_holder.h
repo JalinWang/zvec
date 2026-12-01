@@ -24,6 +24,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_reformer.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/merge_document_slots.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
 
@@ -54,15 +55,15 @@ class MergedProviderIndexHolder final : public IndexHolder,
     bool need_revert{false};
 
     // Filled by init() and consumed by each merged iterator.
-    uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
     std::vector<uint64_t> keep_bits{};
   };
 
-  MergedProviderIndexHolder(IndexQueryMeta output_meta,
-                            std::vector<Source> sources,
-                            uint32_t output_base = 0);
+  MergedProviderIndexHolder(
+      IndexQueryMeta output_meta, std::vector<Source> sources,
+      uint32_t output_base = 0,
+      MergeFilterBy filter_by = MergeFilterBy::kProviderKey);
 
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
@@ -102,6 +103,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   IndexQueryMeta output_meta_{};
   std::vector<Source> sources_{};
   uint32_t output_base_{0};
+  MergeFilterBy filter_by_;
   size_t count_{0};
   size_t filtered_count_{0};
   bool has_filter_{false};

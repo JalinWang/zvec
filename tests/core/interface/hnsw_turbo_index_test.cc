@@ -1778,14 +1778,23 @@ TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
       0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
   auto vectors = RandomVectors();
   AddVectors(source.get(), vectors);
+  // Native producers can store a 64-bit key in the next physical slot.
+  auto streamer = source->index_searcher();
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  zvec::core::IndexQueryMeta query_meta(zvec::core::IndexMeta::DT_FP32,
+                                        kDimension);
+  ASSERT_EQ(0, streamer->add_impl(UINT64_C(1) << 40, vectors.front().data(),
+                                  query_meta, context));
   size_t calls = 0;
   IndexFilter all;
-  all.set([&](uint64_t) {
+  all.set([&](uint64_t row) {
+    EXPECT_EQ(calls, row);
     ++calls;
     return true;
   });
   ASSERT_EQ(0, target->merge({source}, all));
-  EXPECT_EQ(kVectorCount, calls);
+  EXPECT_EQ(kVectorCount + 1, calls);
   EXPECT_EQ(0U, target->get_doc_count());
   EXPECT_TRUE(target->is_trained());
   // Scratch from an interrupted attempt must neither block the next build
@@ -1793,7 +1802,7 @@ TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
   const std::string residue = target_path + ".hnsw-pack.stale";
   ASSERT_TRUE(zvec::ailego::File::MakePath(residue));
   ASSERT_EQ(0, target->merge({source}, IndexFilter()));
-  EXPECT_EQ(kVectorCount, target->get_doc_count());
+  EXPECT_EQ(kVectorCount + 1, target->get_doc_count());
   EXPECT_TRUE(zvec::ailego::File::IsExist(residue));
   zvec::test_util::RemoveTestPath(residue);
   ASSERT_EQ(0, target->close());

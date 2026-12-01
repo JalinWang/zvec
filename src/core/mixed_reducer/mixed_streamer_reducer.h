@@ -22,6 +22,7 @@
 #include <zvec/core/framework/index_reformer.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/merge_document_slots.h"
 
 namespace zvec {
 namespace core {
@@ -70,8 +71,9 @@ class MixedStreamerReducer : public IndexStreamerReducer {
     return merged_holder_;
   }
 
-  void set_output_base(uint32_t base) {
-    output_base_ = base;
+  void merge_document_slots(uint32_t output_base) {
+    filter_by_ = MergeFilterBy::kDocumentSlot;
+    output_base_ = output_base;
   }
   void set_merged_holder(std::shared_ptr<MergedProviderIndexHolder> holder) {
     merged_holder_ = std::move(holder);
@@ -79,15 +81,19 @@ class MixedStreamerReducer : public IndexStreamerReducer {
 
  private:
   int reduce_with_builder(const IndexFilter &filter);
+  template <typename Provider, typename Emit>
+  int read_slots(size_t source, const Provider &provider,
+                 const IndexFilter &filter, uint64_t *source_base,
+                 MergeDocumentSlots *slots, Emit emit);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
-               const IndexFilter &filter, const uint64_t id_offset,
-               uint32_t *next_id);
+               const IndexFilter &filter, uint64_t *source_base,
+               MergeDocumentSlots *slots);
   void add_vec(int *result);
   int read_sparse_vec(size_t source_streamer_index,
                       const IndexSparseProvider::Pointer &provider,
-                      const IndexFilter &filter, const uint64_t id_offset,
-                      uint32_t *next_id);
+                      const IndexFilter &filter, uint64_t *source_base,
+                      MergeDocumentSlots *slots);
   void add_sparse_vec(int *result);
 
   int index_build(IndexHolder::Pointer target_holder);
@@ -107,6 +113,7 @@ class MixedStreamerReducer : public IndexStreamerReducer {
   };
 
   uint32_t output_base_{0};
+  MergeFilterBy filter_by_{MergeFilterBy::kProviderKey};
   bool is_sparse_{false};
 
   Stats stats_{};

@@ -117,6 +117,7 @@ int MixedStreamerReducer::cleanup() {
   source_streamers_reformers_.clear();
   merged_holder_.reset();
   output_base_ = 0;
+  filter_by_ = MergeFilterBy::kProviderKey;
   if (target_streamer_) {
     target_streamer_->cleanup();
   }
@@ -260,20 +261,19 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   auto add_group = thread_pool_->make_group();
 
   std::vector<int> read_results(streamers_.size(), -1);
-  // TODO: use id instead of key
-  // When merging into a non-empty target (e.g. reusing one input as base),
-  // append new docs after the existing ones instead of overwriting from 0.
-  uint64_t id_offset = 0;
-  uint32_t next_id = 0;
-  if (target_builder_ == nullptr) {
-    if (is_sparse_) {
-      auto provider = target_streamer_->create_sparse_provider();
-      if (provider) next_id = provider->slot_count();
-    } else {
-      auto provider = target_streamer_->create_provider();
-      if (provider) next_id = provider->slot_count();
-    }
+  uint64_t source_base = 0;
+  size_t target_span;
+  if (is_sparse_) {
+    auto provider = target_streamer_->create_sparse_provider();
+    if (!provider) return IndexError_Runtime;
+    target_span = provider->slot_count();
+  } else {
+    auto provider = target_streamer_->create_provider();
+    if (!provider) return IndexError_Runtime;
+    target_span = provider->slot_count();
   }
+  if (target_span > UINT32_MAX) return IndexError_Overflow;
+  MergeDocumentSlots slots(target_span);
 
   if (is_sparse_) {
     for (size_t i = 0; i < num_of_add_threads_; i++) {
@@ -289,9 +289,8 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
         break;
       }
       read_results[i] =
-          read_sparse_vec(i, provider, filter, id_offset, &next_id);
+          read_sparse_vec(i, provider, filter, &source_base, &slots);
       if (read_results[i] != 0) break;
-      id_offset += provider->slot_count();
     }
 
     sparse_mt_list_.done();
@@ -309,11 +308,10 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
         read_results[i] = IndexError_Runtime;
         break;
       }
-      read_results[i] = read_vec(i, provider, filter, id_offset, &next_id);
+      read_results[i] = read_vec(i, provider, filter, &source_base, &slots);
       if (read_results[i] != 0) {
         break;
       }
-      id_offset += provider->slot_count();
     }
 
     mt_list_.done();
@@ -338,18 +336,17 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   }
 
   // A NULL tail has no add() call to grow the target's slot range.
-  size_t slots = 0;
   if (is_sparse_) {
     auto provider = target_streamer_->create_sparse_provider();
     if (!provider) return IndexError_Runtime;
-    slots = provider->slot_count();
+    target_span = provider->slot_count();
   } else {
     auto provider = target_streamer_->create_provider();
     if (!provider) return IndexError_Runtime;
-    slots = provider->slot_count();
+    target_span = provider->slot_count();
   }
-  if (slots < next_id) {
-    const int ret = target_streamer_->reserve_slots(next_id);
+  if (target_span < slots.size()) {
+    const int ret = target_streamer_->reserve_slots(slots.size());
     if (ret != 0) return ret;
   }
   stats_.set_reduced_costtime(timer.seconds());
@@ -387,11 +384,52 @@ int MixedStreamerReducer::dump(const IndexDumper::Pointer &dumper) {
   return ret;
 }
 
+template <typename Provider, typename Emit>
+int MixedStreamerReducer::read_slots(size_t source, const Provider &provider,
+                                     const IndexFilter &filter,
+                                     uint64_t *source_base,
+                                     MergeDocumentSlots *slots, Emit emit) {
+  const size_t source_rows = provider->slot_count();
+  if (source_rows > UINT64_MAX - *source_base) return IndexError_Overflow;
+  auto iter = provider->create_slot_iterator();
+  if (!iter) return IndexError_Runtime;
+  size_t ordinal = 0;
+  for (; iter->is_valid(); iter->next(), ++ordinal) {
+    if (iter->status() != 0) return iter->status();
+    if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed))
+      return IndexError_Canceled;
+    if (ordinal >= source_rows) return IndexError_Mismatch;
+    const uint64_t key = iter->key();
+    if (iter->status() != 0) return iter->status();
+    bool keep = false;
+    if (merged_holder_) {
+      keep = merged_holder_->keep(source, ordinal);
+    } else {
+      int ret =
+          KeepMergeSlot(filter, filter_by_, *source_base, ordinal, key, &keep);
+      if (ret != 0) return ret;
+    }
+    uint32_t output_id;
+    int ret = slots->visit(keep, key, &output_id);
+    if (ret != 0) return ret;
+    if (!keep) ++*stats_.mutable_filtered_count();
+    if (output_id != UINT32_MAX) {
+      ret = emit(iter, output_id);
+      if (ret != 0) return ret;
+      if (iter->status() != 0) return iter->status();
+    }
+  }
+  if (iter->status() != 0) return iter->status();
+  if (ordinal != source_rows) return IndexError_Mismatch;
+  *source_base += source_rows;
+  return 0;
+}
+
 int MixedStreamerReducer::read_vec(size_t source_streamer_index,
                                    const IndexProvider::Pointer &provider,
                                    const IndexFilter &filter,
-                                   const uint64_t id_offset,
-                                   uint32_t *next_id) {
+                                   uint64_t *source_base,
+                                   MergeDocumentSlots *slots) {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const auto &quantizer = source_streamers_quantizers_[source_streamer_index];
@@ -431,53 +469,12 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     need_encode = !same_layout;
   }
 
-  if (!provider) {
-    LOG_ERROR("Source provider is null, index=%zu", source_streamer_index);
-    return IndexError_Runtime;
-  }
-  IndexProvider::Iterator::Pointer iterator = provider->create_slot_iterator();
-  if (!iterator) {
-    LOG_ERROR("Failed to create source provider iterator, index=%zu",
-              source_streamer_index);
-    return IndexError_Runtime;
-  }
-
-  size_t ordinal = 0;
   const auto originals =
       !target_builder_ && target_streamer_quantizer_ &&
               target_streamer_quantizer_->requires_original_vectors()
           ? target_streamer_->original_provider()
           : nullptr;
-  while (iterator->is_valid()) {
-    if (iterator->status() != 0) {
-      return iterator->status();
-    }
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("read_vec cancelled.");
-      return 0;
-    }
-    const uint64_t key = iterator->key();
-    if (iterator->status() != 0) {
-      return iterator->status();
-    }
-    const auto document_id = key == UINT64_MAX ? ordinal : key;
-    if (document_id > UINT64_MAX - id_offset) return IndexError_Overflow;
-    const bool excluded =
-        merged_holder_ ? !merged_holder_->keep(source_streamer_index, ordinal)
-                       : filter(document_id + id_offset);
-    ++ordinal;
-    if (excluded) {
-      (*stats_.mutable_filtered_count())++;
-      iterator->next();
-      continue;
-    }
-    if (*next_id == UINT32_MAX) return IndexError_Overflow;
-    const uint32_t output_id = (*next_id)++;
-    if (key == UINT64_MAX) {
-      iterator->next();
-      continue;
-    }
-
+  auto emit = [&](const auto &iterator, uint32_t output_id) -> int {
     // The build provider is keyed by the rewritten ID, including on append.
     IndexStorage::MemoryBlock original_block;
     const void *vector_data;
@@ -538,17 +535,16 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
       return IndexError_Mismatch;
     }
 
-    // TODO: use id instead of key
     if (!mt_list_.produce(
             VectorItem(output_id, std::move(bytes), needs_convert))) {
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
     }
-    iterator->next();
-  }
-  if (iterator->status() != 0) return iterator->status();
-  return ordinal == provider->slot_count() ? 0 : IndexError_Mismatch;
+    return 0;
+  };
+  return read_slots(source_streamer_index, provider, filter, source_base, slots,
+                    emit);
 }
 
 void MixedStreamerReducer::add_vec(int *result) {
@@ -618,7 +614,6 @@ void MixedStreamerReducer::add_vec(int *result) {
       }
     }
 
-    // TODO: use id instead of key
     int ret = target_streamer_->add_with_id_impl(
         (uint32_t)vector_item.pkey_, vector, add_meta, target_streamer_context);
     if (ret != 0) {
@@ -672,7 +667,6 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
       add_meta = new_meta;
     }
 
-    // TODO: use id instead of key
     int ret = target_streamer_->add_with_id_impl(
         (uint32_t)sparse_vector_item.pkey_, sparse_count, indices, values,
         add_meta, target_streamer_context);
@@ -692,7 +686,8 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
 
 int MixedStreamerReducer::read_sparse_vec(
     size_t source_streamer_index, const IndexSparseProvider::Pointer &provider,
-    const IndexFilter &filter, const uint64_t id_offset, uint32_t *next_id) {
+    const IndexFilter &filter, uint64_t *source_base,
+    MergeDocumentSlots *slots) {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const bool need_revert =
@@ -701,43 +696,18 @@ int MixedStreamerReducer::read_sparse_vec(
   const bool need_convert =
       target_streamer_reformer_ && (!reformer || need_revert);
 
-  if (!provider) return IndexError_Runtime;
-  IndexStreamer::SparseProvider::Iterator::Pointer iterator =
-      provider->create_slot_iterator();
-  if (!iterator) return IndexError_Runtime;
-
-  size_t ordinal = 0;
-  while (iterator->is_valid()) {
+  auto emit = [&](const auto &iterator, uint32_t output_id) -> int {
+    const auto sparse_count = iterator->sparse_count();
+    const auto *indices = iterator->sparse_indices();
+    const auto *values = iterator->sparse_data();
     if (iterator->status() != 0) return iterator->status();
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("read_sparse_vec cancelled.");
-      return 0;
-    }
-    const auto key = iterator->key();
-    if (iterator->status() != 0) return iterator->status();
-    const auto document_id = key == UINT64_MAX ? ordinal : key;
-    if (document_id > UINT64_MAX - id_offset) return IndexError_Overflow;
-    ++ordinal;
-    if (filter(document_id + id_offset)) {
-      (*stats_.mutable_filtered_count())++;
-      iterator->next();
-      continue;
-    }
-    if (*next_id == UINT32_MAX) return IndexError_Overflow;
-    const uint32_t output_id = (*next_id)++;
-    if (key == UINT64_MAX) {
-      iterator->next();
-      continue;
-    }
-
-    auto sparse_count = iterator->sparse_count();
+    if (sparse_count && (!indices || !values)) return IndexError_ReadData;
     std::vector<uint32_t> sparse_indices(sparse_count);
     std::string sparse_values;
 
     if (need_revert) {
       std::string new_sparse_values;
-      if (reformer->revert(iterator->sparse_count(), iterator->sparse_indices(),
-                           iterator->sparse_data(),
+      if (reformer->revert(sparse_count, indices, values,
                            {
                                IndexMeta::MetaType::MT_SPARSE,
                                streamer->meta().data_type(),
@@ -749,15 +719,14 @@ int MixedStreamerReducer::read_sparse_vec(
       sparse_values = std::move(new_sparse_values);
     } else {
       sparse_values.resize(sparse_count * streamer->meta().unit_size());
-      memcpy(sparse_values.data(), iterator->sparse_data(),
-             sparse_values.size());
+      if (sparse_count)
+        memcpy(sparse_values.data(), values, sparse_values.size());
     }
 
     // TODO: eliminate the copy
-    memcpy(sparse_indices.data(), iterator->sparse_indices(),
-           sparse_indices.size() * sizeof(uint32_t));
+    if (sparse_count)
+      memcpy(sparse_indices.data(), indices, sparse_count * sizeof(uint32_t));
 
-    // TODO: use id instead of key
     if (!sparse_mt_list_.produce(
             SparseVectorItem(output_id, std::move(sparse_indices),
                              std::move(sparse_values), need_convert))) {
@@ -765,10 +734,10 @@ int MixedStreamerReducer::read_sparse_vec(
                 (size_t)iterator->key());
       return IndexError_Runtime;
     }
-    iterator->next();
-  }
-  if (iterator->status() != 0) return iterator->status();
-  return ordinal == provider->slot_count() ? 0 : IndexError_Mismatch;
+    return 0;
+  };
+  return read_slots(source_streamer_index, provider, filter, source_base, slots,
+                    emit);
 }
 
 int MixedStreamerReducer::plan_builder_merge(const IndexFilter &filter) {
@@ -801,7 +770,7 @@ int MixedStreamerReducer::plan_builder_merge(const IndexFilter &filter) {
   }
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
-      original_query_meta_, std::move(sources), output_base_);
+      original_query_meta_, std::move(sources), output_base_, filter_by_);
   int ret = holder->init(filter, stop_flag_);
   if (ret == 0) merged_holder_ = std::move(holder);
   return ret;

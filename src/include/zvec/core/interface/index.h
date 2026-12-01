@@ -133,7 +133,9 @@ class ZVEC_CORE_API Index {
   // virtual int build() = 0;
   virtual int train();
 
-  // virtual int dump(const std::string &file_path) = 0;
+  // The filter receives the zero-based slot in the concatenated sources.
+  // Returning true drops the row. Every retained row occupies one target slot,
+  // including rows without a vector.
   virtual int merge(const std::vector<Index::Pointer> &indexes,
                     const IndexFilter &filter,
                     const MergeOptions &options = {});

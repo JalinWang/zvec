@@ -15,9 +15,9 @@
 #include "hnsw_bulk_builder.h"
 #include <atomic>
 #include <chrono>
-#include <limits>
 #include <new>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/merge_document_slots.h"
 #include "utility/stable_vector_holder.h"
 #include "hnsw_build_dumper.h"
 #include "hnsw_streamer.h"
@@ -52,31 +52,35 @@ int HnswBulkBuilder::add_source(IndexProvider::Pointer provider) {
 }
 
 int HnswBulkBuilder::prepare(const IndexFilter &filter) {
-  // Cache decisions once, using reduce()'s source-key offsets and dense IDs.
+  MergeDocumentSlots slots;
   uint64_t base = 0;
   for (const auto &provider : providers_) {
-    if (provider->count() > std::numeric_limits<uint32_t>::max() - base) {
-      return IndexError_Overflow;
-    }
-    auto iter = provider->create_iterator();
+    const auto rows = provider->slot_count();
+    if (rows > UINT64_MAX - base) return IndexError_Overflow;
+    auto iter = provider->create_slot_iterator();
     if (!iter) return IndexError_Runtime;
-    for (; iter->is_valid(); iter->next()) {
+    size_t ordinal = 0;
+    for (; iter->is_valid(); iter->next(), ++ordinal) {
+      if (iter->status() != 0) return iter->status();
       const uint64_t key = iter->key();
       if (iter->status() != 0) return iter->status();
-      if (key > std::numeric_limits<uint32_t>::max() - base) {
-        return IndexError_Overflow;
-      }
-      if (filter.is_valid() && filter(base + key)) continue;
+      // A packed source advertised one live vector per slot during preflight.
+      if (ordinal >= rows || key == UINT64_MAX) return IndexError_Mismatch;
+      bool keep = false;
+      int ret = KeepMergeSlot(filter, MergeFilterBy::kDocumentSlot, base,
+                              ordinal, key, &keep);
+      uint32_t output_id;
+      if (ret == 0) ret = slots.visit(keep, key, &output_id);
+      if (ret != 0) return ret;
+      if (output_id == UINT32_MAX) continue;
       const void *data = iter->data();
       if (iter->status() != 0) return iter->status();
       if (!data) return IndexError_ReadData;
-      if (vectors_.size() >= std::numeric_limits<uint32_t>::max()) {
-        return IndexError_Overflow;
-      }
       vectors_.emplace_back(data);
     }
     if (iter->status() != 0) return iter->status();
-    base += provider->count();
+    if (ordinal != rows) return IndexError_Mismatch;
+    base += rows;
   }
   return 0;
 }

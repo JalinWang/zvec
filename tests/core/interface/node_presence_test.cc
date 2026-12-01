@@ -849,6 +849,94 @@ INSTANTIATE_TEST_SUITE_P(StorageAndMapping, SparseNodePresenceTest,
                          testing::Combine(testing::Bool(), testing::Bool(),
                                           testing::Bool()));
 
+TEST(PhysicalSlotsTest, MergeKeepsDenseAndSparseFieldsOnTheSameDocuments) {
+  const std::string path = "test_cross_field_merge_slots";
+  std::filesystem::remove_all(path);
+  std::filesystem::create_directory(path);
+  const auto storage = StorageOptions::StorageType::kMMAP;
+  const uint32_t surviving_rows[] = {0, 2, 3, 4, 6, 7};
+  IndexFilter deleted;
+  deleted.set([](uint64_t row) { return row == 1 || row == 5; });
+
+  for (bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+    const std::string field = path + (sparse ? "/sparse" : "/dense");
+    const std::set<uint32_t> present = sparse ? std::set<uint32_t>{1, 2, 4, 6}
+                                              : std::set<uint32_t>{0, 1, 4, 5};
+    auto param = FlatIndexParamBuilder()
+                     .with_dimension(sparse ? 0 : kDimension)
+                     .with_is_sparse(sparse)
+                     .with_use_id_map(true)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(sparse ? MetricType::kInnerProduct
+                                              : MetricType::kL2sq)
+                     .build();
+    std::vector<Index::Pointer> sources;
+    for (uint32_t base : {0u, 4u}) {
+      auto source = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, source);
+      ASSERT_EQ(0, source->open(field + std::to_string(base), {storage, true}));
+      for (uint32_t slot = 0; slot < 4; ++slot) {
+        const uint32_t row = base + slot;
+        if (!present.count(row)) {
+          ASSERT_EQ(0, source->add({NullVector{}}, slot));
+          continue;
+        }
+        float value = row + 1;
+        std::vector<float> dense(kDimension, value);
+        if (!sparse && row == 1) {
+          // A native primary key can differ from the document's slot.
+          auto streamer = source->index_searcher();
+          auto ctx = streamer->create_context();
+          ASSERT_EQ(
+              0, streamer->add_impl(
+                     100, dense.data(),
+                     core::IndexQueryMeta(DataType::DT_FP32, kDimension), ctx));
+        } else if (sparse) {
+          ASSERT_EQ(0, source->add({SparseVector{1, &row, &value}}, slot));
+        } else {
+          ASSERT_EQ(0, source->add({DenseVector{dense.data()}}, slot));
+        }
+      }
+      sources.push_back(std::move(source));
+    }
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(field, {storage, true}));
+    ASSERT_EQ(0, target->merge(sources, deleted));
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(field, {storage, false, true}));
+    ASSERT_EQ(std::size(surviving_rows), target->get_slot_count());
+    for (uint32_t slot = 0; slot < std::size(surviving_rows); ++slot) {
+      const uint32_t row = surviving_rows[slot];
+      SCOPED_TRACE(row);
+      VectorDataBuffer fetched;
+      int ret = target->fetch(slot, &fetched);
+      if (!present.count(row)) {
+        EXPECT_NE(0, ret);
+        continue;
+      }
+      ASSERT_EQ(0, ret);
+      const float value = row + 1;
+      if (sparse) {
+        auto &vector = std::get<SparseVectorBuffer>(fetched.vector_buffer);
+        ASSERT_EQ(1u, vector.count);
+        EXPECT_EQ(row, vector.get_indices()[0]);
+        EXPECT_FLOAT_EQ(value, vector.get_values<float>()[0]);
+      } else {
+        std::vector<float> expected(kDimension, value);
+        const auto &data =
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+        ASSERT_EQ(expected.size() * sizeof(float), data.size());
+        EXPECT_EQ(0, std::memcmp(data.data(), expected.data(), data.size()));
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    for (auto &source : sources) ASSERT_EQ(0, source->close());
+  }
+  std::filesystem::remove_all(path);
+}
+
 TEST(PhysicalSlotsTest, StreamerMergePreservesNullTailsWithDefaultOptions) {
   const std::string path = "test_default_streamer_merge_slots";
   for (bool sparse : {false, true}) {

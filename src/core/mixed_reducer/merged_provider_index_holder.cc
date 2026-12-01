@@ -42,7 +42,7 @@ void AppendBit(std::vector<uint64_t> *bits, size_t ordinal, bool value) {
 class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
  public:
   explicit Iterator(MergedProviderIndexHolder *owner)
-      : owner_(owner), output_key_(owner->output_base_) {
+      : owner_(owner), slots_(owner->output_base_) {
     this->seek_to_kept();
   }
 
@@ -120,7 +120,6 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     }
     source_iter_->next();
     ++source_ordinal_;
-    ++output_key_;
     data_ = nullptr;
     data_prepared_ = false;
     revert_buffer_.clear();
@@ -171,10 +170,13 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
           return;
         }
         if (key != UINT64_MAX) ++source_vector_count_;
-        if (owner_->keep(source_index_, source_ordinal_)) {
-          if (key != UINT64_MAX) return;
-          ++output_key_;
+        const int ret = slots_.visit(
+            owner_->keep(source_index_, source_ordinal_), key, &output_key_);
+        if (ret != 0) {
+          owner_->set_status(ret);
+          return;
         }
+        if (output_key_ != UINT32_MAX) return;
         source_iter_->next();
         ++source_ordinal_;
       }
@@ -216,7 +218,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   size_t source_index_{0};
   size_t source_ordinal_{0};
   size_t source_vector_count_{0};
-  uint64_t output_key_{0};
+  MergeDocumentSlots slots_;
+  uint32_t output_key_{UINT32_MAX};
   IndexProvider::Pointer source_provider_{};
   IndexHolder::Iterator::Pointer source_iter_{};
   mutable std::string revert_buffer_{};
@@ -239,7 +242,7 @@ class MergedProviderIndexHolder::OrdinalReader final
     keys_.reserve(owner_->count());
     const bool has_empty_slots = owner_->slot_count() != owner_->count();
     if (has_empty_slots) output_ids_.reserve(owner_->count());
-    uint64_t output_id = owner_->output_base_;
+    MergeDocumentSlots slots(owner_->output_base_);
     source_ends_.reserve(owner_->sources_.size());
     for (size_t source_index = 0; source_index < owner_->sources_.size();
          ++source_index) {
@@ -269,12 +272,13 @@ class MergedProviderIndexHolder::OrdinalReader final
           return fail(iter->status());
         }
         if (key != UINT64_MAX) ++vector_count;
-        if (owner_->keep(source_index, ordinal)) {
-          if (key != UINT64_MAX) {
-            keys_.push_back(key);
-            if (has_empty_slots) output_ids_.push_back(output_id);
-          }
-          ++output_id;
+        uint32_t output_id;
+        const int ret =
+            slots.visit(owner_->keep(source_index, ordinal), key, &output_id);
+        if (ret != 0) return fail(ret);
+        if (output_id != UINT32_MAX) {
+          keys_.push_back(key);
+          if (has_empty_slots) output_ids_.push_back(output_id);
         }
       }
       if (iter->status() != 0) {
@@ -430,10 +434,11 @@ int MergedProviderIndexHolder::retain_stable_data(
 
 MergedProviderIndexHolder::MergedProviderIndexHolder(
     IndexQueryMeta output_meta, std::vector<Source> sources,
-    uint32_t output_base)
+    uint32_t output_base, MergeFilterBy filter_by)
     : output_meta_(output_meta),
       sources_(std::move(sources)),
-      output_base_(output_base) {}
+      output_base_(output_base),
+      filter_by_(filter_by) {}
 
 int MergedProviderIndexHolder::init(const IndexFilter &filter,
                                     std::atomic<bool> *stop_flag) {
@@ -457,7 +462,7 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
 
   stop_flag_ = stop_flag;
   has_filter_ = filter.is_valid();
-  size_t kept_slots = output_base_;
+  MergeDocumentSlots slots(output_base_);
   uint64_t logical_id_base = 0;
 
   for (size_t source_index = 0; source_index < sources_.size();
@@ -489,7 +494,6 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
       return this->status();
     }
 
-    source.logical_id_base = logical_id_base;
     source.keep_bits.clear();
     if (has_filter_) {
       const size_t provider_count = source_rows;
@@ -522,23 +526,22 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
         return this->status();
       }
       if (key != UINT64_MAX) ++source.provider_count;
-      const auto document_id = key == UINT64_MAX ? ordinal : key;
-      if (document_id >
-          std::numeric_limits<uint64_t>::max() - source.logical_id_base) {
-        this->set_status(IndexError_Overflow);
-        return this->status();
+      if (ordinal >= source_rows) {
+        set_status(IndexError_Mismatch);
+        return status();
       }
-      const bool keep_item = !filter(source.logical_id_base + document_id);
-      if (has_filter_) {
-        AppendBit(&source.keep_bits, ordinal, keep_item);
+      bool keep = false;
+      int ret = KeepMergeSlot(filter, filter_by_, logical_id_base, ordinal, key,
+                              &keep);
+      uint32_t output_id;
+      if (ret == 0) ret = slots.visit(keep, key, &output_id);
+      if (ret != 0) {
+        set_status(ret);
+        return status();
       }
-      if (keep_item) {
-        if (kept_slots == UINT32_MAX) {
-          this->set_status(IndexError_Overflow);
-          return this->status();
-        }
-        ++kept_slots;
-        if (key == UINT64_MAX) continue;
+      if (has_filter_) AppendBit(&source.keep_bits, ordinal, keep);
+      if (!keep) ++filtered_count_;
+      if (output_id != UINT32_MAX) {
         if (!data_validated) {
           const void *source_data = iter->data();
           if (iter->status() != 0) {
@@ -553,11 +556,11 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
           }
           if (source.need_revert) {
             std::string reverted;
-            int ret = source.quantizer
-                          ? source.quantizer->dequantize(
-                                source_data, source.provider_meta, &reverted)
-                          : source.reformer->revert(
-                                source_data, source.provider_meta, &reverted);
+            ret = source.quantizer
+                      ? source.quantizer->dequantize(
+                            source_data, source.provider_meta, &reverted)
+                      : source.reformer->revert(
+                            source_data, source.provider_meta, &reverted);
             if (ret != 0) {
               LOG_ERROR("Failed to decode source vector, source=%zu ret=%d",
                         source_index, ret);
@@ -575,13 +578,7 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
           }
           data_validated = true;
         }
-        if (count_ == std::numeric_limits<size_t>::max()) {
-          this->set_status(IndexError_Overflow);
-          return this->status();
-        }
         ++count_;
-      } else {
-        ++filtered_count_;
       }
     }
     if (iter->status() != 0) {
@@ -596,7 +593,7 @@ int MergedProviderIndexHolder::plan(const IndexFilter &filter,
     logical_id_base += source_rows;
   }
 
-  set_slot_count(kept_slots);
+  set_slot_count(slots.size());
   plan_ = mode;
   return 0;
 }

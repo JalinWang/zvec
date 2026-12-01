@@ -1819,7 +1819,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Failed to init reducer");
     return core::IndexError_Runtime;
   }
-  reducer->set_output_base(get_slot_count());
+  reducer->merge_document_slots(get_slot_count());
   if (pending_quantizer_training_ ||
       (converter_ != nullptr && reformer_ == nullptr)) {
     std::vector<core::MergedProviderIndexHolder::Source> sources;
@@ -1865,7 +1865,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
            !slots_only && (index->reformer_ || index->turbo_quantizer_)});
     }
     auto holder = std::make_shared<core::MergedProviderIndexHolder>(
-        input_vector_meta_, std::move(sources), get_slot_count());
+        input_vector_meta_, std::move(sources), get_slot_count(),
+        core::MergeFilterBy::kDocumentSlot);
     int init_ret =
         external_originals ? holder->plan_slots(filter) : holder->init(filter);
     if (init_ret != 0) return init_ret;
