@@ -271,6 +271,11 @@ class MergedProviderIndexHolder::OrdinalReader final
         if (iter->status() != 0) {
           return fail(iter->status());
         }
+        // A key lookup can resolve a different row, even when the row with
+        // the duplicate key was filtered out. Read such sources by slot.
+        if (owner_->filter_by_ == MergeFilterBy::kDocumentSlot &&
+            key != UINT64_MAX && key != ordinal)
+          return IndexError_NotImplemented;
         if (key != UINT64_MAX) ++vector_count;
         uint32_t output_id;
         const int ret =

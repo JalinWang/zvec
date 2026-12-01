@@ -937,6 +937,57 @@ TEST(PhysicalSlotsTest, MergeKeepsDenseAndSparseFieldsOnTheSameDocuments) {
   std::filesystem::remove_all(path);
 }
 
+TEST(PhysicalSlotsTest, IvfMergeReadsTheSurvivingDuplicateKeyBySlot) {
+  const std::string path = "test_ivf_merge_duplicate_key";
+  std::filesystem::remove_all(path);
+  std::filesystem::create_directory(path);
+  const auto storage = StorageOptions::StorageType::kMMAP;
+  auto source_param = HNSWIndexParamBuilder()
+                          .with_dimension(kDimension)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_use_id_map(true)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(path + "/source", {storage, true}));
+  auto streamer = source->index_searcher();
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  const core::IndexQueryMeta meta(DataType::DT_FP32, kDimension);
+  for (float value : {11.f, 22.f}) {
+    std::vector<float> vector(kDimension, value);
+    ASSERT_EQ(0, streamer->add_impl(0, vector.data(), meta, ctx));
+  }
+
+  auto target_param = IVFIndexParamBuilder()
+                          .with_dimension(kDimension)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_n_list(1)
+                          .build();
+  for (uint32_t keep : {0u, 1u}) {
+    SCOPED_TRACE(keep);
+    auto target = IndexFactory::CreateAndInitIndex(*target_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(path + "/target" + std::to_string(keep),
+                              {storage, true}));
+    IndexFilter filter;
+    filter.set([keep](uint64_t slot) { return slot != keep; });
+    ASSERT_EQ(0, target->merge({source}, filter));
+    ASSERT_EQ(1u, target->get_slot_count());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(0, &fetched));
+    const std::vector<float> expected(kDimension, keep == 0 ? 11.f : 22.f);
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(expected.size() * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), bytes.size()));
+    ASSERT_EQ(0, target->close());
+  }
+  ASSERT_EQ(0, source->close());
+  std::filesystem::remove_all(path);
+}
+
 TEST(PhysicalSlotsTest, StreamerMergePreservesNullTailsWithDefaultOptions) {
   const std::string path = "test_default_streamer_merge_slots";
   for (bool sparse : {false, true}) {
