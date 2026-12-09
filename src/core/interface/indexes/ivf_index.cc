@@ -31,7 +31,7 @@ int IVFIndex::create_and_init_converter_reformer(
   // inverted lists are encoded, after their centroid assignments are known.
   if (index_param.is_sparse ||
       (param.enable_rotate && param.type != QuantizerType::kPQ) ||
-      index_param.data_type != DataType::DT_FP32 ||
+      input_vector_meta_.data_type() != DataType::DT_FP32 ||
       (index_param.metric_type != MetricType::kL2sq &&
        index_param.metric_type != MetricType::kInnerProduct &&
        index_param.metric_type != MetricType::kCosine)) {
@@ -242,8 +242,8 @@ int IVFIndex::open(const std::string &file_path,
 }
 
 int IVFIndex::generate_holder() {
-  return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_);
+  return BuildMultiPassHolder(input_vector_meta_.data_type(), param_.dimension,
+                              doc_cache_, converter_, &holder_);
 }
 
 int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
@@ -257,17 +257,20 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
+  std::string out_vector_buffer;
+  if (promote_fp16_input_) {
+    prepare_dense_input(dense_vector.data, &out_vector_buffer);
+  } else {
+    out_vector_buffer.assign(static_cast<const char *>(dense_vector.data),
+                             input_vector_meta_.element_size());
+  }
 
   std::lock_guard<std::mutex> lock(mutex_);
   while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(
-        input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
+    std::string fake_data(input_vector_meta_.element_size(), 0);
     doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
   }
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
+  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
   return 0;
 }
 
@@ -424,6 +427,8 @@ int IVFIndex::_collect_dense_result(
     if (!vector) return core::IndexError_ReadData;
     result->reverted_vector_list_.emplace_back(
         static_cast<const char *>(vector), input_vector_meta_.element_size());
+    ret = restore_dense_output(&result->reverted_vector_list_.back());
+    if (ret != 0) return ret;
   }
   return 0;
 }

@@ -85,9 +85,10 @@ int ReadPersistedFlatIndexMeta(const std::string &file_path,
 //! express it. Turbo quantizers cover dense row-major FP32 input without
 //! rotation; each quantizer additionally supports a fixed metric set.
 std::string SelectTurboQuantizerName(const QuantizerParam &quantizer_param,
-                                     const FlatIndexParam &flat_param) {
+                                     const FlatIndexParam &flat_param,
+                                     DataType input_type) {
   if (flat_param.is_sparse || quantizer_param.enable_rotate ||
-      flat_param.data_type != DataType::DT_FP32 ||
+      input_type != DataType::DT_FP32 ||
       flat_param.major_order == IndexMeta::MO_COLUMN) {
     return {};
   }
@@ -287,8 +288,8 @@ int FlatIndex::create_and_init_converter_reformer(
   // kernels funneled through the streamer entity) whenever a turbo quantizer
   // can express the configuration; only the remaining combinations fall
   // through to the legacy converter/metric pipeline.
-  const std::string quantizer_name =
-      SelectTurboQuantizerName(quantizer_param, flat_param);
+  const std::string quantizer_name = SelectTurboQuantizerName(
+      quantizer_param, flat_param, input_vector_meta_.data_type());
   if (!quantizer_name.empty()) {
     return create_and_init_turbo_quantizer(
         quantizer_name, MakeTurboQuantizerParams(quantizer_param, flat_param));
